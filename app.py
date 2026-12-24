@@ -56,8 +56,62 @@ def interpret_quality_score(score):
         return "Needs Improvement"
     return "Poor"
 
+
+def remove_cleaned_outlier_rows(row_ids_to_remove):
+    """Remove selected original row IDs from the cleaned dataset."""
+    row_ids = st.session_state["cleaned_row_ids"]
+    row_ids_to_remove = set(row_ids_to_remove)
+    keep_mask = [row_id not in row_ids_to_remove for row_id in row_ids]
+    removed_count = len(row_ids) - sum(keep_mask)
+
+    st.session_state["cleaned_dataset"] = (
+        st.session_state["cleaned_dataset"].iloc[keep_mask].copy()
+    )
+    st.session_state["cleaned_row_ids"] = [
+        row_id for row_id, keep in zip(row_ids, keep_mask) if keep
+    ]
+    st.session_state["outlier_removal_result"] = removed_count
+    st.session_state["outlier_selection_generation"] += 1
+
+
+def remove_selected_outliers(selection_key):
+    """Remove the row IDs selected in the outlier-management widget."""
+    remove_cleaned_outlier_rows(st.session_state.get(selection_key, []))
+
+
+def remove_all_outliers():
+    """Remove all detected outlier row IDs from the cleaned dataset."""
+    remove_cleaned_outlier_rows(
+        st.session_state.get("anomaly_outlier_ids", [])
+    )
+
+
 if uploaded_file is not None:
     df = pd.read_csv(uploaded_file)
+
+    cleaning_source_key = (
+        getattr(uploaded_file, "name", "uploaded_dataset"),
+        getattr(uploaded_file, "size", 0),
+        int(pd.util.hash_pandas_object(df, index=True).sum()),
+    )
+
+    if (
+        "cleaned_dataset" not in st.session_state
+        or st.session_state.get("cleaned_dataset_source") != cleaning_source_key
+        or "cleaned_row_ids" not in st.session_state
+    ):
+        st.session_state["cleaned_dataset"] = df.copy()
+        st.session_state["cleaned_row_ids"] = list(range(1, len(df) + 1))
+        st.session_state["cleaned_dataset_source"] = cleaning_source_key
+        st.session_state["duplicate_cleaning_success"] = False
+        st.session_state["missing_cleaning_success"] = False
+        st.session_state["anomaly_assessment"] = None
+        st.session_state["anomaly_result_key"] = None
+        st.session_state["anomaly_outlier_ids"] = []
+        st.session_state["outlier_removal_result"] = None
+        st.session_state["outlier_selection_generation"] = (
+            st.session_state.get("outlier_selection_generation", 0) + 1
+        )
 
     st.success("Dataset uploaded successfully!")
 
@@ -169,11 +223,10 @@ if uploaded_file is not None:
 
     st.markdown(
         "The DataMedic Data Quality Score is a project-defined composite indicator "
-        "based on completeness and uniqueness. Its multidimensional approach is "
-        "informed by established data-quality research, including Wang and Strong "
-        "(1996), Pipino et al. (2002), and research on data-quality metric "
-        "requirements by Heinrich et al. (2018). The selected equal weighting is "
-        "an initial design decision and has not yet been empirically validated."
+        "based on completeness and uniqueness. Its focus on multiple quality "
+        "dimensions is motivated by data-quality research, including Wang and "
+        "Strong (1996) and Pipino et al. (2002), but the formula and equal weighting "
+        "are DataMedic design choices and have not been empirically validated."
     )
 
     st.subheader("Data Quality Analysis")
@@ -223,6 +276,8 @@ if uploaded_file is not None:
 
     if not numerical_columns:
         st.session_state["anomaly_assessment"] = None
+        st.session_state["anomaly_result_key"] = None
+        st.session_state["anomaly_outlier_ids"] = []
         st.info("Insufficient numerical data: no numerical columns are available for outlier detection.")
     else:
         selected_columns = st.multiselect(
@@ -233,6 +288,8 @@ if uploaded_file is not None:
 
         if not selected_columns:
             st.session_state["anomaly_assessment"] = None
+            st.session_state["anomaly_result_key"] = None
+            st.session_state["anomaly_outlier_ids"] = []
             st.info("Select at least one numerical column to run outlier detection.")
         else:
             contamination = st.slider(
@@ -248,45 +305,73 @@ if uploaded_file is not None:
 
             if analysis_data.shape[1] == 0:
                 st.session_state["anomaly_assessment"] = None
+                st.session_state["anomaly_result_key"] = None
+                st.session_state["anomaly_outlier_ids"] = []
                 st.info("Insufficient numerical data: the selected columns contain no usable values.")
             elif len(analysis_data) < 2:
                 st.session_state["anomaly_assessment"] = None
+                st.session_state["anomaly_result_key"] = None
+                st.session_state["anomaly_outlier_ids"] = []
                 st.info("Insufficient numerical data: at least two records are required.")
             else:
                 analysis_data = analysis_data.fillna(analysis_data.median(numeric_only=True))
 
                 if analysis_data.isna().any().any():
+                    st.session_state["anomaly_assessment"] = None
+                    st.session_state["anomaly_result_key"] = None
+                    st.session_state["anomaly_outlier_ids"] = []
                     st.info("Insufficient numerical data: missing values could not be resolved safely.")
                 else:
-                    model = IsolationForest(
-                        contamination=contamination,
-                        random_state=42,
-                        n_jobs=1,
+                    result_key = (
+                        cleaning_source_key,
+                        tuple(selected_columns),
+                        contamination,
                     )
 
-                    predictions = model.fit_predict(analysis_data)
+                    if st.session_state.get("anomaly_result_key") != result_key:
+                        model = IsolationForest(
+                            contamination=contamination,
+                            random_state=42,
+                            n_jobs=1,
+                        )
 
-                    st.session_state["anomaly_assessment"] = {
-                        "records_analysed": len(predictions),
-                        "potential_outliers": int((predictions == -1).sum()),
-                        "outlier_percentage": (
-                            int((predictions == -1).sum()) / len(predictions)
-                        ) * 100,
-                    }
+                        predictions = model.fit_predict(analysis_data)
+                        outlier_positions = np.flatnonzero(
+                            predictions == -1
+                        ).tolist()
+                        st.session_state["anomaly_result_key"] = result_key
+                        st.session_state["anomaly_outlier_ids"] = [
+                            position + 1 for position in outlier_positions
+                        ]
+                        st.session_state["outlier_selection_generation"] += 1
+                        st.session_state["outlier_removal_result"] = None
+                        st.session_state["anomaly_assessment"] = {
+                            "records_analysed": len(predictions),
+                            "potential_outliers": len(outlier_positions),
+                            "outlier_percentage": (
+                                len(outlier_positions) / len(predictions)
+                            ) * 100,
+                        }
 
                     labelled_records = df.copy()
-                    labelled_records["Outlier Status"] = [
-                        "Potential Outlier" if prediction == -1 else "Normal"
-                        for prediction in predictions
-                    ]
+                    outlier_ids = st.session_state["anomaly_outlier_ids"]
 
-                    outlier_count = int((predictions == -1).sum())
-                    outlier_percentage = (outlier_count / len(predictions)) * 100
+                    outlier_count = len(outlier_ids)
+                    outlier_percentage = (
+                        outlier_count / st.session_state["anomaly_assessment"][
+                            "records_analysed"
+                        ]
+                    ) * 100
 
                     metric_col1, metric_col2, metric_col3 = st.columns(3)
 
                     with metric_col1:
-                        st.metric("Total Records Analysed", len(predictions))
+                        st.metric(
+                            "Total Records Analysed",
+                            st.session_state["anomaly_assessment"][
+                                "records_analysed"
+                            ],
+                        )
 
                     with metric_col2:
                         st.metric("Potential Outliers", outlier_count)
@@ -294,31 +379,75 @@ if uploaded_file is not None:
                     with metric_col3:
                         st.metric("Potential Outliers (%)", f"{outlier_percentage:.2f}%")
 
-                    detected_outliers = labelled_records[predictions == -1]
+                    detected_outliers = labelled_records.iloc[
+                        [row_id - 1 for row_id in outlier_ids]
+                    ].copy()
 
                     if detected_outliers.empty:
                         st.info("No potential outliers detected in the selected data.")
                     else:
-                        st.dataframe(detected_outliers, use_container_width=True)
+                        detected_outliers["Outlier Status"] = "Potential Outlier"
+                        row_id_column = "DataMedic Row ID"
+                        while row_id_column in detected_outliers.columns:
+                            row_id_column += " (DataMedic)"
+                        detected_outliers.insert(
+                            0,
+                            row_id_column,
+                            outlier_ids,
+                        )
+                        st.dataframe(
+                            detected_outliers,
+                            use_container_width=True,
+                        )
+
+    # Outlier Management
+    st.markdown("### Outlier Management")
+    st.warning(
+        "Potential outliers are not necessarily erroneous records. "
+        "Review each record before removing it."
+    )
+
+    outlier_ids = st.session_state.get("anomaly_outlier_ids", [])
+    if outlier_ids:
+        selection_generation = st.session_state[
+            "outlier_selection_generation"
+        ]
+        selection_key = (
+            f"selected_outlier_row_ids_{selection_generation}"
+        )
+        selected_outlier_ids = st.multiselect(
+            "Select individual potential outlier rows to remove "
+            "(Row IDs are stable and 1-based)",
+            options=outlier_ids,
+            format_func=lambda row_id: f"Row {row_id}",
+            key=selection_key,
+        )
+
+        selected_col, all_col = st.columns(2)
+        with selected_col:
+            st.button(
+                "Remove Selected Outliers",
+                on_click=remove_selected_outliers,
+                args=(selection_key,),
+                disabled=not selected_outlier_ids,
+            )
+        with all_col:
+            st.button(
+                "Remove All Detected Outliers",
+                on_click=remove_all_outliers,
+            )
+
+        removal_result = st.session_state.get("outlier_removal_result")
+        if removal_result is not None:
+            st.success(
+                f"Removed {removal_result} outlier "
+                f"{'row' if removal_result == 1 else 'rows'} from the cleaned dataset."
+            )
+    else:
+        st.info("No potential outliers are available to manage.")
 
     # Data Cleaning Operations
     st.subheader("Data Cleaning Operations")
-
-    cleaning_source_key = (
-        getattr(uploaded_file, "name", "uploaded_dataset"),
-        getattr(uploaded_file, "size", 0),
-        int(pd.util.hash_pandas_object(df, index=True).sum()),
-    )
-
-    if (
-        "cleaned_dataset" not in st.session_state
-        or st.session_state.get("cleaned_dataset_source") != cleaning_source_key
-    ):
-        st.session_state["cleaned_dataset"] = df.copy()
-        st.session_state["cleaned_dataset_source"] = cleaning_source_key
-        st.session_state["duplicate_cleaning_success"] = False
-        st.session_state["missing_cleaning_success"] = False
-        st.session_state["anomaly_assessment"] = None
 
     # Remove Duplicate Rows
     st.markdown("### Remove Duplicate Rows")
@@ -330,7 +459,18 @@ if uploaded_file is not None:
 
     if st.button("Remove Duplicate Rows"):
         working_dataset = st.session_state["cleaned_dataset"].copy()
-        st.session_state["cleaned_dataset"] = working_dataset.drop_duplicates().copy()
+        keep_mask = ~working_dataset.duplicated().to_numpy()
+        st.session_state["cleaned_dataset"] = (
+            working_dataset.iloc[keep_mask].copy()
+        )
+        st.session_state["cleaned_row_ids"] = [
+            row_id
+            for row_id, keep in zip(
+                st.session_state["cleaned_row_ids"],
+                keep_mask,
+            )
+            if keep
+        ]
         st.session_state["duplicate_cleaning_success"] = True
         st.session_state["missing_cleaning_success"] = False
 
@@ -540,85 +680,116 @@ if uploaded_file is not None:
         mime="text/csv",
     )
 
-    st.subheader("Methodology and Research References")
+    st.subheader("Methodology & Research References")
 
-    with st.expander("Methodology and Research References", expanded=False):
-        st.markdown("#### Missing Value Analysis")
+    with st.expander("Open methodology and references", expanded=False):
+        st.markdown("#### Missing Value Analysis and Imputation")
         st.write(
-            "Missing values are identified by checking each DataFrame cell with "
-            "Pandas missing-value functions and summing the results by column. "
-            "A value is counted as missing when Pandas identifies it as `NaN`, `NaT`, "
-            "or another supported missing-value representation."
+            "DataMedic uses `DataFrame.isna()` to mark missing cells and counts them "
+            "by column. Pandas treats values such as `NaN`, `None`, and `NaT` as "
+            "missing; empty strings and infinity are not missing values by default."
+        )
+        st.write(
+            "For supported columns with missing values, the selected numerical "
+            "strategy fills gaps with that column's mean (arithmetic average) or "
+            "median (middle value). Categorical columns with supported object, "
+            "category, or boolean types use the most frequent value (mode); if modes "
+            "tie, the first value returned by Pandas is used. Columns that are "
+            "entirely missing or have unsupported types are skipped."
         )
         st.markdown(
-            "**Software documentation:** "
-            "[Pandas Working with Missing Data](https://pandas.pydata.org/docs/user_guide/missing_data.html)."
+            "**Official documentation:** "
+            "[Pandas `isna`](https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.isna.html), "
+            "[`fillna`](https://pandas.pydata.org/docs/reference/api/pandas.Series.fillna.html), "
+            "[`mean`](https://pandas.pydata.org/docs/reference/api/pandas.Series.mean.html), "
+            "[`median`](https://pandas.pydata.org/docs/reference/api/pandas.Series.median.html), "
+            "[`mode`](https://pandas.pydata.org/docs/reference/api/pandas.Series.mode.html)."
         )
 
-        st.markdown("#### Missing Value Imputation")
+        st.markdown("#### Duplicate Detection")
         st.write(
-            "DataMedic applies the selected strategy only to columns containing missing "
-            "values. Numerical columns use a Pandas mean or median, while categorical "
-            "columns use the most frequent value (mode). Columns that are 100% missing "
-            "or unsupported are skipped rather than assigning an invented value. "
-            "The implementation uses Pandas directly, not Scikit-learn's SimpleImputer."
+            "Rows are duplicates when all column values match. `DataFrame.duplicated()` "
+            "keeps the first occurrence by default and marks later copies; the duplicate "
+            "preview uses `keep=False` to show every row in a duplicate group. "
+            "**Remove Duplicate Rows** keeps the first copy in the cleaned working "
+            "dataset. The original upload is not modified."
         )
         st.markdown(
-            "**Software documentation:** "
-            "[Scikit-learn SimpleImputer](https://scikit-learn.org/stable/modules/generated/sklearn.impute.SimpleImputer.html)."
-        )
-
-        st.markdown("#### Duplicate Detection and Removal")
-        st.write(
-            "Pandas `duplicated()` marks repeated rows, while `drop_duplicates()` removes "
-            "duplicates from a separate cleaned working copy. The original uploaded "
-            "DataFrame remains unchanged."
-        )
-        st.markdown(
-            "**Software documentation:** "
-            "[Pandas duplicated](https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.duplicated.html) · "
-            "[Pandas drop_duplicates](https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.drop_duplicates.html)."
+            "**Official documentation:** "
+            "[Pandas `DataFrame.duplicated`](https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.duplicated.html) "
+            "and [`DataFrame.iloc`](https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.iloc.html)."
         )
 
         st.markdown("#### Potential Outlier Detection")
         st.write(
-            "Isolation Forest identifies records that are comparatively easy to isolate "
-            "in random feature partitions. It supports selected numerical columns and "
-            "reports potential outliers separately; an anomaly is not necessarily an "
-            "incorrect or erroneous record."
+            "Isolation Forest builds an ensemble of trees using random feature and "
+            "split choices. Each tree partitions records until a record is isolated; "
+            "unusual records tend to need fewer splits and therefore have shorter "
+            "average paths through the trees. The `contamination` setting defines "
+            "the score threshold used to label potential outliers."
+        )
+        st.write(
+            "DataMedic fits the existing model on selected numerical columns. For "
+            "that analysis only, infinities are treated as missing, all-missing "
+            "features are dropped, and remaining gaps are filled with column medians. "
+            "A flagged record is only a potential anomaly: unusual values can be "
+            "valid in context and are not proof of an error."
+        )
+        st.write(
+            "The outlier table shows stable 1-based row IDs. **Remove Selected "
+            "Outliers** removes the selected IDs; **Remove All Detected Outliers** "
+            "removes all currently detected IDs. Both act on the cleaned working "
+            "dataset, preserve earlier cleaning, and leave the original upload intact."
         )
         st.markdown(
-            "**Software documentation:** "
-            "[Scikit-learn IsolationForest](https://scikit-learn.org/stable/modules/generated/sklearn.ensemble.IsolationForest.html)."
-        )
-        st.markdown(
-            "**Research reference:** Liu, F. T., Ting, K. M., and Zhou, Z.-H. (2008), "
-            '"Isolation Forest," Eighth IEEE International Conference on Data Mining, pp. 413–422. '
-            "[DOI: 10.1109/ICDM.2008.17](https://doi.org/10.1109/ICDM.2008.17)."
+            "**Official documentation:** "
+            "[Scikit-learn `IsolationForest`](https://scikit-learn.org/stable/modules/generated/sklearn.ensemble.IsolationForest.html); "
+            "Pandas [`replace`](https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.replace.html), "
+            "[`dropna`](https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.dropna.html), "
+            "and [`fillna`](https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.fillna.html)."
         )
 
         st.markdown("#### Data Quality Assessment")
         st.write(
-            "Completeness represents the percentage of non-missing cells. Uniqueness "
-            "represents the percentage of rows that are not duplicates. DataMedic then "
-            "calculates an equal-weighted, project-defined composite score of "
-            "(Completeness + Uniqueness) / 2. This formula is not proposed as a universal "
-            "scientific formula or directly claimed as a formula proposed by the cited papers."
+            "**Completeness** is the percentage of non-missing cells: "
+            "`(total cells - missing cells) / total cells * 100`. "
+            "**Uniqueness** is the percentage of rows not marked as later duplicate "
+            "copies: `(total rows - duplicate rows) / total rows * 100`. "
+            "Each measure is 0 when its denominator is empty."
+        )
+        st.write(
+            "The exact DataMedic score is "
+            "`(Completeness + Uniqueness) / 2`, with both inputs expressed as "
+            "percentages. Its displayed labels are Excellent (90-100), Good "
+            "(75-<90), Needs Improvement (50-<75), and Poor (<50)."
+        )
+        st.warning(
+            "This is a project-defined indicator, not a universal industry standard. "
+            "The equal weighting and interpretation thresholds are design choices "
+            "that have not been empirically validated. The score covers only "
+            "completeness and duplicate-based uniqueness; it does not measure "
+            "accuracy, consistency, validity, timeliness, or fitness for a specific "
+            "use. Outlier results are reported separately and do not reduce the score."
+        )
+
+        st.markdown("#### Research References")
+        st.markdown(
+            "1. Wang, R. Y., & Strong, D. M. (1996). "
+            "[Beyond Accuracy: What Data Quality Means to Data Consumers](https://doi.org/10.1080/07421222.1996.11518099). "
+            "*Journal of Management Information Systems, 12*(4), 5-33."
         )
         st.markdown(
-            "**Research references:**"
+            "2. Pipino, L. L., Lee, Y. W., & Wang, R. Y. (2002). "
+            "[Data Quality Assessment](https://doi.org/10.1145/505248.506010). "
+            "*Communications of the ACM, 45*(4), 211-218."
         )
         st.markdown(
-            "1. Wang, R. Y., and Strong, D. M. (1996), \"Beyond Accuracy: What Data Quality "
-            "Means to Data Consumers,\" *Journal of Management Information Systems*. "
-            "[DOI: 10.1080/07421222.1996.11518099](https://doi.org/10.1080/07421222.1996.11518099)."
+            "3. Liu, F. T., Ting, K. M., & Zhou, Z.-H. (2008). "
+            "[Isolation Forest](https://doi.org/10.1109/ICDM.2008.17). "
+            "*Proceedings of the Eighth IEEE International Conference on Data Mining*, "
+            "413-422."
         )
         st.markdown(
-            "2. Pipino, L. L., Lee, Y. W., and Wang, R. Y. (2002), \"Data Quality Assessment,\" "
-            "*Communications of the ACM*. "
-            "[DOI: 10.1145/505248.506010](https://doi.org/10.1145/505248.506010)."
-        )
-        st.markdown(
-            "3. Heinrich, B., Hristova, D., Klier, M., Schiller, A., and Szubartowicz, M. "
-            "(2018), \"Requirements for Data Quality Metrics.\""
+            "**Interface documentation:** "
+            "[Streamlit `st.expander`](https://docs.streamlit.io/develop/api-reference/layout/st.expander)."
         )
